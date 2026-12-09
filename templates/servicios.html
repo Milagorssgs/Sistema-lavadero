@@ -16,6 +16,7 @@
                 <th>Precio</th>
                 <th>Duración (min)</th>
                 <th>Estado</th>
+                <th>Acciones</th>
             </tr>
         </thead>
         <tbody>
@@ -27,6 +28,16 @@
                 <td>${{ s.precio }}</td>
                 <td>{{ s.duracion }}</td>
                 <td>{{ 'Activo' if s.estado == 1 else 'Inactivo' }}</td>
+                <td style="display: flex; gap: 6px;">
+                    <a href="{{ url_for('servicio_editar', id=s.id) }}" class="btn btn-secondary btn-sm" title="Editar">
+                        <i class="fas fa-edit"></i> Editar
+                    </a>
+                    {% if s.estado == 1 %}
+                    <a href="{{ url_for('servicio_eliminar', id=s.id) }}" class="btn btn-danger btn-sm" title="Dar de baja" onclick="return confirm('¿Está seguro de dar de baja este servicio?');">
+                        <i class="fas fa-trash-alt"></i> Eliminar
+                    </a>
+                    {% endif %}
+                </td>
             </tr>
             {% else %}
             <tr>

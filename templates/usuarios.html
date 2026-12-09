@@ -3,6 +3,9 @@
 {% block content %}
 <div class="page-header">
     <h2><i class="fas fa-user-shield" style="color: var(--primary-color);"></i> Usuarios del Sistema</h2>
+    {% if session.get('rol') == 'administrador' %}
+    <a href="{{ url_for('usuario_nuevo') }}" class="btn btn-primary"><i class="fas fa-user-plus"></i> Nuevo Usuario</a>
+    {% endif %}
 </div>
 
 <div class="table-container" style="margin-top: 20px;">
@@ -13,6 +16,9 @@
                 <th>Usuario</th>
                 <th>Rol</th>
                 <th>Estado</th>
+                {% if session.get('rol') == 'administrador' %}
+                <th>Acciones</th>
+                {% endif %}
             </tr>
         </thead>
         <tbody>
@@ -22,10 +28,23 @@
                 <td><strong>{{ u.username }}</strong></td>
                 <td><span style="text-transform: capitalize;">{{ u.rol }}</span></td>
                 <td>{{ 'Activo' if u.activo == 1 else 'Inactivo' }}</td>
+                {% if session.get('rol') == 'administrador' %}
+                <td style="display: flex; gap: 6px;">
+                    <a href="{{ url_for('usuario_editar', id=u.id) }}" class="btn btn-secondary btn-sm" title="Editar usuario y rol">
+                        <i class="fas fa-edit"></i> Editar
+                    </a>
+                    {% if u.id != session.get('user_id') and u.activo == 1 %}
+                    <form method="POST" action="{{ url_for('usuario_eliminar', id=u.id) }}" style="display:inline;" onsubmit="return confirm('¿Seguro que deseas dar de baja al usuario {{ u.username }}?');">
+                        <button type="submit" class="btn btn-danger btn-sm" title="Dar de baja">
+                            <i class="fas fa-user-slash"></i> Baja
+                        </button>
+                    </form>
+                    {% endif %}
+                </td>
+                {% endif %}
             </tr>
             {% endfor %}
         </tbody>
     </table>
-    <p style="margin-top: 15px; color: #666; font-size: 0.9rem;">* La creación y edición de usuarios se realiza mediante base de datos o consola para mayor seguridad en esta versión.</p>
 </div>
 {% endblock %}

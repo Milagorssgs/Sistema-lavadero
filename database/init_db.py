@@ -2,11 +2,12 @@ import sqlite3
 import os
 from werkzeug.security import generate_password_hash
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'database.db')
+DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'database.db')
 
-def init_db():
-    print(f"Creando base de datos en: {DB_PATH}")
-    conn = sqlite3.connect(DB_PATH)
+def init_db(db_path=None):
+    target = db_path or os.environ.get('LAVADERO_DB', DEFAULT_DB_PATH)
+    print(f"Creando base de datos en: {target}")
+    conn = sqlite3.connect(target)
     cursor = conn.cursor()
 
     # Tabla Configuración
@@ -38,6 +39,7 @@ def init_db():
         telefono TEXT NOT NULL,
         email TEXT,
         direccion TEXT,
+        activo INTEGER NOT NULL DEFAULT 1,
         fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     ''')
@@ -51,6 +53,7 @@ def init_db():
         modelo TEXT NOT NULL,
         patente TEXT UNIQUE NOT NULL,
         tipo TEXT NOT NULL,
+        activo INTEGER NOT NULL DEFAULT 1,
         FOREIGN KEY (cliente_id) REFERENCES clientes(id)
     )
     ''')

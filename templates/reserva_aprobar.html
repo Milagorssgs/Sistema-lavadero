@@ -1,0 +1,45 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="page-header">
+    <h2><i class="fas fa-check-circle" style="color: var(--success-color);"></i> Aprobar Reserva Online #{{ reserva.id }}</h2>
+    <a href="{{ url_for('reservas_list') }}" class="btn btn-secondary"><i class="fas fa-arrow-left"></i> Volver</a>
+</div>
+
+<div class="form-container">
+    <div style="background: var(--card-bg); padding: 15px; border-radius: 8px; margin-bottom: 20px; border: 1px solid var(--border-color);">
+        <p><strong>Cliente:</strong> {{ reserva.cliente_nombre }} {{ reserva.cliente_apellido }}</p>
+        <p><strong>Teléfono:</strong> {{ reserva.cliente_telefono }}</p>
+        <p><strong>Vehículo:</strong> {{ reserva.vehiculo_marca }} {{ reserva.vehiculo_modelo }} ({{ reserva.vehiculo_patente }})</p>
+        <p><strong>Servicio:</strong> {{ reserva.servicio_nombre }} ({{ reserva.duracion }} min)</p>
+        <p><strong>Fecha y Hora:</strong> {{ reserva.fecha }} - {{ reserva.hora }}</p>
+    </div>
+
+    <form method="POST">
+        {% if cliente_existente %}
+        <div class="alert alert-info" style="margin-bottom: 15px;">
+            El cliente ya se encuentra registrado en el sistema y será reutilizado.
+        </div>
+        {% else %}
+        <div class="alert alert-warning" style="margin-bottom: 15px;">
+            El cliente no existe en el sistema. Podés completar correo y domicilio (opcionales) para darlo de alta:
+        </div>
+        <div class="form-group">
+            <label for="email">Correo electrónico (opcional)</label>
+            <input type="email" id="email" name="email" class="form-control">
+        </div>
+        <div class="form-group">
+            <label for="direccion">Domicilio (opcional)</label>
+            <input type="text" id="direccion" name="direccion" class="form-control">
+        </div>
+        {% endif %}
+
+        <div style="display: flex; gap: 10px; margin-top: 20px;">
+            <button type="submit" class="btn btn-success" style="flex: 1;">
+                <i class="fas fa-check"></i> Confirmar Aprobación y Crear Turno
+            </button>
+            <a href="{{ url_for('reservas_list') }}" class="btn btn-secondary">Cancelar</a>
+        </div>
+    </form>
+</div>
+{% endblock %}

@@ -2,16 +2,87 @@ from flask import Flask, render_template, request, redirect, url_for, session, f
 from werkzeug.security import generate_password_hash, check_password_hash
 import sqlite3
 import os
+import re
 from datetime import datetime, timedelta
 
 app = Flask(__name__)
 app.secret_key = 'super_secret_key_academica'
-DB_PATH = os.path.join(os.path.dirname(__file__), 'database.db')
+DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), 'database.db')
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    db_path = os.environ.get('LAVADERO_DB', DEFAULT_DB_PATH)
+    conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA foreign_keys = ON')
     return conn
+
+
+def normalizar_patente(valor):
+    return re.sub(r'[\s-]+', '', valor.strip().upper())
+
+
+def validar_patente(valor):
+    p = normalizar_patente(valor)
+    if not re.match(r'^[A-Z0-9]{6,7}$', p):
+        return None, 'La patente debe tener 6 o 7 caracteres alfanuméricos (ej: AA123BB o ABC123).'
+    return p, None
+
+
+def hora_a_minutos(hora_str):
+    partes = hora_str.strip().split(':')
+    if len(partes) != 2:
+        raise ValueError('Formato de hora inválido')
+    h, m = int(partes[0]), int(partes[1])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError('Hora fuera de rango')
+    return h * 60 + m
+
+
+def hay_superposicion(conn, fecha, hora_inicio, duracion_min, excluir_turno_id=None, excluir_reserva_id=None):
+    nuevo_inicio = hora_a_minutos(hora_inicio)
+    nuevo_fin = nuevo_inicio + int(duracion_min)
+
+    q_turnos = '''
+        SELECT t.id, t.hora, s.duracion
+        FROM turnos t
+        JOIN servicios s ON t.servicio_id = s.id
+        WHERE t.fecha = ? AND t.estado != 'Cancelado'
+    '''
+    p_turnos = [fecha]
+    if excluir_turno_id is not None:
+        q_turnos += ' AND t.id != ?'
+        p_turnos.append(excluir_turno_id)
+
+    for t in conn.execute(q_turnos, p_turnos).fetchall():
+        try:
+            ini_ex = hora_a_minutos(t['hora'])
+            fin_ex = ini_ex + int(t['duracion'])
+            if nuevo_inicio < fin_ex and nuevo_fin > ini_ex:
+                return True
+        except ValueError:
+            continue
+
+    q_reservas = '''
+        SELECT r.id, r.hora, s.duracion
+        FROM reservas r
+        JOIN servicios s ON r.servicio_id = s.id
+        WHERE r.fecha = ? AND r.estado != 'Cancelado'
+    '''
+    p_reservas = [fecha]
+    if excluir_reserva_id is not None:
+        q_reservas += ' AND r.id != ?'
+        p_reservas.append(excluir_reserva_id)
+
+    for r in conn.execute(q_reservas, p_reservas).fetchall():
+        try:
+            ini_ex = hora_a_minutos(r['hora'])
+            fin_ex = ini_ex + int(r['duracion'])
+            if nuevo_inicio < fin_ex and nuevo_fin > ini_ex:
+                return True
+        except ValueError:
+            continue
+
+    return False
 
 # ----- RUTAS DE AUTENTICACIÓN -----
 @app.route('/login', methods=['GET', 'POST'])
@@ -158,11 +229,11 @@ def dashboard():
 def clientes():
     buscar = request.args.get('buscar', '')
     conn = get_db()
-    query = 'SELECT * FROM clientes'
+    query = 'SELECT * FROM clientes WHERE activo = 1'
     params = []
     
     if buscar:
-        query += ' WHERE nombre LIKE ? OR apellido LIKE ? OR telefono LIKE ?'
+        query += ' AND (nombre LIKE ? OR apellido LIKE ? OR telefono LIKE ?)'
         params.extend([f'%{buscar}%', f'%{buscar}%', f'%{buscar}%'])
         
     clientes = conn.execute(query, params).fetchall()
@@ -216,10 +287,10 @@ def cliente_editar(id):
 @login_required
 def cliente_eliminar(id):
     conn = get_db()
-    conn.execute('DELETE FROM clientes WHERE id = ?', (id,))
+    conn.execute('UPDATE clientes SET activo = 0 WHERE id = ?', (id,))
     conn.commit()
     conn.close()
-    flash('Cliente eliminado correctamente.', 'success')
+    flash('Cliente dado de baja correctamente.', 'success')
     return redirect(url_for('clientes'))
 
 @app.route('/cliente/<int:id>')
@@ -251,11 +322,12 @@ def vehiculos():
         SELECT v.*, c.nombre, c.apellido 
         FROM vehiculos v 
         JOIN clientes c ON v.cliente_id = c.id
+        WHERE v.activo = 1
     '''
     params = []
     
     if buscar:
-        query += ' WHERE v.patente LIKE ? OR c.nombre LIKE ? OR c.apellido LIKE ?'
+        query += ' AND (v.patente LIKE ? OR c.nombre LIKE ? OR c.apellido LIKE ?)'
         params.extend([f'%{buscar}%', f'%{buscar}%', f'%{buscar}%'])
         
     vehiculos = conn.execute(query, params).fetchall()
@@ -266,36 +338,121 @@ def vehiculos():
 @login_required
 def vehiculo_nuevo():
     conn = get_db()
-    if request.method == 'POST':
-        cliente_id = request.form['cliente_id']
-        marca = request.form['marca']
-        modelo = request.form['modelo']
-        patente = request.form['patente'].upper()
-        tipo = request.form['tipo']
-        
-        try:
-            conn.execute('INSERT INTO vehiculos (cliente_id, marca, modelo, patente, tipo) VALUES (?, ?, ?, ?, ?)',
-                         (cliente_id, marca, modelo, patente, tipo))
-            conn.commit()
-            flash('Vehículo registrado correctamente.', 'success')
+    try:
+        clientes = conn.execute('SELECT id, nombre, apellido FROM clientes').fetchall()
+        if request.method == 'POST':
+            cliente_id = request.form['cliente_id']
+            marca = request.form['marca']
+            modelo = request.form['modelo']
+            patente_raw = request.form['patente']
+            tipo = request.form['tipo']
+
+            patente, err = validar_patente(patente_raw)
+            if err:
+                flash(err, 'danger')
+                return render_template('vehiculo_form.html', vehiculo=None, clientes=clientes)
+
+            try:
+                conn.execute('INSERT INTO vehiculos (cliente_id, marca, modelo, patente, tipo) VALUES (?, ?, ?, ?, ?)',
+                             (cliente_id, marca, modelo, patente, tipo))
+                conn.commit()
+                flash('Vehículo registrado correctamente.', 'success')
+                return redirect(url_for('vehiculos'))
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                dueno = conn.execute(
+                    'SELECT c.nombre, c.apellido FROM vehiculos v JOIN clientes c ON v.cliente_id = c.id WHERE v.patente = ?',
+                    (patente,)
+                ).fetchone()
+                if dueno:
+                    flash(f"La patente ya se encuentra registrada a nombre de {dueno['nombre']} {dueno['apellido']}.", 'danger')
+                else:
+                    flash('La patente ya existe registrada en el sistema.', 'danger')
+
+        return render_template('vehiculo_form.html', vehiculo=None, clientes=clientes)
+    finally:
+        conn.close()
+
+@app.route('/vehiculo/<int:id>/editar', methods=['GET', 'POST'])
+@login_required
+def vehiculo_editar(id):
+    conn = get_db()
+    try:
+        vehiculo = conn.execute('SELECT * FROM vehiculos WHERE id = ?', (id,)).fetchone()
+        if not vehiculo:
+            flash('Vehículo no encontrado.', 'danger')
             return redirect(url_for('vehiculos'))
-        except sqlite3.IntegrityError:
-            flash('La patente ya existe registrada en el sistema.', 'danger')
-        finally:
-            conn.close()
-            
-    clientes = conn.execute('SELECT id, nombre, apellido FROM clientes').fetchall()
-    conn.close()
-    return render_template('vehiculo_form.html', vehiculo=None, clientes=clientes)
+        clientes = conn.execute('SELECT id, nombre, apellido FROM clientes WHERE activo = 1').fetchall()
+
+        if request.method == 'POST':
+            cliente_id = request.form['cliente_id']
+            marca = request.form['marca'].strip()
+            modelo = request.form['modelo'].strip()
+            patente_raw = request.form['patente']
+            tipo = request.form['tipo']
+
+            patente, err = validar_patente(patente_raw)
+            if err:
+                flash(err, 'danger')
+                return render_template('vehiculo_form.html', vehiculo=vehiculo, clientes=clientes)
+
+            duplicado = conn.execute(
+                'SELECT v.id, c.nombre, c.apellido FROM vehiculos v JOIN clientes c ON v.cliente_id = c.id WHERE v.patente = ? AND v.id != ?',
+                (patente, id)
+            ).fetchone()
+            if duplicado:
+                flash(f"La patente ya se encuentra registrada a nombre de {duplicado['nombre']} {duplicado['apellido']}.", 'danger')
+                return render_template('vehiculo_form.html', vehiculo=vehiculo, clientes=clientes)
+
+            conn.execute(
+                'UPDATE vehiculos SET cliente_id=?, marca=?, modelo=?, patente=?, tipo=? WHERE id=?',
+                (cliente_id, marca, modelo, patente, tipo, id)
+            )
+            conn.commit()
+            flash('Vehículo actualizado correctamente.', 'success')
+            return redirect(url_for('vehiculos'))
+
+        return render_template('vehiculo_form.html', vehiculo=vehiculo, clientes=clientes)
+    finally:
+        conn.close()
+
+
+@app.route('/vehiculo/<int:id>/historial')
+@login_required
+def vehiculo_historial(id):
+    conn = get_db()
+    try:
+        vehiculo = conn.execute(
+            'SELECT v.*, c.nombre, c.apellido FROM vehiculos v JOIN clientes c ON v.cliente_id = c.id WHERE v.id = ?',
+            (id,)
+        ).fetchone()
+        if not vehiculo:
+            flash('Vehículo no encontrado.', 'danger')
+            return redirect(url_for('vehiculos'))
+
+        historial = conn.execute('''
+            SELECT t.id, t.fecha, t.hora, t.estado, s.nombre AS servicio,
+                   COALESCE(SUM(p.monto_abonado), 0) AS monto_cobrado
+            FROM turnos t
+            JOIN servicios s ON t.servicio_id = s.id
+            LEFT JOIN pagos p ON p.turno_id = t.id
+            WHERE t.vehiculo_id = ?
+            GROUP BY t.id
+            ORDER BY t.fecha DESC, t.hora DESC
+        ''', (id,)).fetchall()
+        return render_template('vehiculo_historial.html', vehiculo=vehiculo, historial=historial)
+    finally:
+        conn.close()
+
 
 @app.route('/vehiculo/<int:id>/eliminar')
 @login_required
 def vehiculo_eliminar(id):
     conn = get_db()
-    conn.execute('DELETE FROM vehiculos WHERE id = ?', (id,))
+    conn.execute('UPDATE vehiculos SET activo = 0 WHERE id = ?', (id,))
     conn.commit()
     conn.close()
-    flash('Vehículo eliminado correctamente.', 'success')
+    flash('Vehículo dado de baja correctamente.', 'success')
     return redirect(url_for('vehiculos'))
 
 # ----- MÓDULO SERVICIOS -----
@@ -352,10 +509,10 @@ def servicio_editar(id):
 @login_required
 def servicio_eliminar(id):
     conn = get_db()
-    conn.execute('DELETE FROM servicios WHERE id = ?', (id,))
+    conn.execute('UPDATE servicios SET estado = 0 WHERE id = ?', (id,))
     conn.commit()
     conn.close()
-    flash('Servicio eliminado correctamente.', 'success')
+    flash('Servicio dado de baja correctamente.', 'success')
     return redirect(url_for('servicios'))
 
 # ----- MÓDULO TURNOS / AGENDA -----
@@ -388,10 +545,11 @@ def turno_nuevo():
         hora = request.form['hora']
         observaciones = request.form['observaciones']
         
-        # Validar superposición de turnos
-        existente = conn.execute('SELECT id FROM turnos WHERE fecha = ? AND hora = ? AND estado != "Cancelado"', (fecha, hora)).fetchone()
-        
-        if existente:
+        servicio = conn.execute('SELECT duracion FROM servicios WHERE id = ?', (servicio_id,)).fetchone()
+        duracion = int(servicio['duracion']) if servicio else 30
+
+        # Validar superposición de turnos por duración
+        if hay_superposicion(conn, fecha, hora, duracion):
             flash('El horario seleccionado ya está ocupado. Por favor, seleccione otro horario.', 'danger')
         else:
             conn.execute('''
@@ -450,7 +608,18 @@ def pago_nuevo(turno_id):
     ''', (turno_id,)).fetchone()
     
     if request.method == 'POST':
-        monto_abonado = float(request.form['monto_abonado'])
+        try:
+            monto_abonado = float(request.form.get('monto_abonado', '').strip().replace(',', '.'))
+        except ValueError:
+            flash('Ingresá un monto válido.', 'danger')
+            conn.close()
+            return render_template('pago_form.html', turno=turno)
+
+        if monto_abonado <= 0:
+            flash('El monto debe ser mayor que 0.', 'danger')
+            conn.close()
+            return render_template('pago_form.html', turno=turno)
+
         metodo_pago = request.form['metodo_pago']
         
         subtotal = turno['precio']
@@ -465,23 +634,27 @@ def pago_nuevo(turno_id):
         monto_total = subtotal
 
         if tipo_ajuste == 'descuento':
-            if porcentaje_ajuste > 100:
-                flash('El descuento no puede superar el 100%.', 'danger')
-                return redirect(url_for('pago_nuevo', turno_id=turno_id))
-            if porcentaje_ajuste < 0:
-                flash('El descuento no puede ser negativo.', 'danger')
-                return redirect(url_for('pago_nuevo', turno_id=turno_id))
+            if porcentaje_ajuste > 100 or porcentaje_ajuste < 0:
+                flash('El descuento debe estar entre 0% y 100%.', 'danger')
+                conn.close()
+                return render_template('pago_form.html', turno=turno)
             monto_ajuste = subtotal * (porcentaje_ajuste / 100)
             monto_total = subtotal - monto_ajuste
         elif tipo_ajuste == 'aumento':
             if porcentaje_ajuste < 0:
                 flash('El aumento no puede ser negativo.', 'danger')
-                return redirect(url_for('pago_nuevo', turno_id=turno_id))
+                conn.close()
+                return render_template('pago_form.html', turno=turno)
             monto_ajuste = subtotal * (porcentaje_ajuste / 100)
             monto_total = subtotal + monto_ajuste
         else:
             tipo_ajuste = None
             porcentaje_ajuste = 0
+
+        if monto_total < 0:
+            flash('El total final no puede ser negativo.', 'danger')
+            conn.close()
+            return render_template('pago_form.html', turno=turno)
             
         saldo_pendiente = monto_total - monto_abonado
         estado = 'Pagado' if saldo_pendiente <= 0 else 'Pago parcial'
@@ -526,50 +699,98 @@ def comprobante(pago_id):
 
 # ----- MÓDULO REPORTES -----
 @app.route('/reportes')
-@login_required
-def reportes():
-    conn = get_db()
-    
-    # Total recaudado
-    total_recaudado = conn.execute('SELECT SUM(monto_abonado) FROM pagos').fetchone()[0] or 0
-    
-    # Autos atendidos
-    autos_atendidos = conn.execute('SELECT COUNT(*) FROM turnos WHERE estado = "Finalizado"').fetchone()[0] or 0
-    
-    # Servicios más utilizados
-    servicios_top = conn.execute('''
-        SELECT s.nombre, COUNT(t.id) as cantidad
-        FROM turnos t
-        JOIN servicios s ON t.servicio_id = s.id
-        WHERE t.estado = "Finalizado"
-        GROUP BY s.id
-        ORDER BY cantidad DESC
-        LIMIT 5
-    ''').fetchall()
-    
-    conn.close()
-    return render_template('reportes.html', total_recaudado=total_recaudado, autos_atendidos=autos_atendidos, servicios_top=servicios_top)
-
-# ----- MÓDULO USUARIOS (Solo Admin) -----
-@app.route('/usuarios')
 @admin_required
+def reportes():
+    periodo = request.args.get('periodo', 'diario')
+    fecha_sel = request.args.get('fecha', datetime.now().strftime('%Y-%m-%d'))
+    mes_sel = request.args.get('mes', datetime.now().strftime('%Y-%m'))
+
+    if periodo == 'mensual':
+        try:
+            dt_inicio = datetime.strptime(mes_sel + '-01', '%Y-%m-%d')
+        except ValueError:
+            mes_sel = datetime.now().strftime('%Y-%m')
+            dt_inicio = datetime.strptime(mes_sel + '-01', '%Y-%m-%d')
+        if dt_inicio.month == 12:
+            dt_fin = dt_inicio.replace(year=dt_inicio.year + 1, month=1)
+        else:
+            dt_fin = dt_inicio.replace(month=dt_inicio.month + 1)
+    else:
+        periodo = 'diario'
+        try:
+            dt_inicio = datetime.strptime(fecha_sel, '%Y-%m-%d')
+        except ValueError:
+            fecha_sel = datetime.now().strftime('%Y-%m-%d')
+            dt_inicio = datetime.strptime(fecha_sel, '%Y-%m-%d')
+        dt_fin = dt_inicio + timedelta(days=1)
+
+    inicio_str = dt_inicio.strftime('%Y-%m-%d')
+    fin_str = dt_fin.strftime('%Y-%m-%d')
+
+    conn = get_db()
+    try:
+        total_recaudado = conn.execute(
+            'SELECT COALESCE(SUM(monto_abonado), 0) FROM pagos WHERE fecha >= ? AND fecha < ?',
+            (inicio_str, fin_str),
+        ).fetchone()[0]
+
+        autos_atendidos = conn.execute(
+            "SELECT COUNT(*) FROM turnos WHERE estado = 'Finalizado' AND fecha >= ? AND fecha < ?",
+            (inicio_str, fin_str),
+        ).fetchone()[0]
+
+        servicios_top = conn.execute('''
+            SELECT s.nombre, COUNT(t.id) as cantidad
+            FROM turnos t
+            JOIN servicios s ON t.servicio_id = s.id
+            WHERE t.estado = 'Finalizado' AND t.fecha >= ? AND t.fecha < ?
+            GROUP BY s.id
+            ORDER BY cantidad DESC
+            LIMIT 5
+        ''', (inicio_str, fin_str)).fetchall()
+    finally:
+        conn.close()
+
+    return render_template(
+        'reportes.html',
+        total_recaudado=total_recaudado,
+        autos_atendidos=autos_atendidos,
+        servicios_top=servicios_top,
+        periodo=periodo,
+        fecha_sel=fecha_sel,
+        mes_sel=mes_sel,
+    )
+
+# ----- MÓDULO USUARIOS (Admin CRUD completo, Dueño solo lectura) -----
+@app.route('/usuarios')
+@login_required
 def usuarios():
+    if session.get('rol') not in ('administrador', 'dueno'):
+        flash('Acceso denegado. Permisos insuficientes.', 'danger')
+        return redirect(url_for('dashboard'))
     conn = get_db()
     usuarios = conn.execute('SELECT id, username, rol, activo FROM usuarios').fetchall()
     conn.close()
     return render_template('usuarios.html', usuarios=usuarios)
 
 @app.route('/usuario/nuevo', methods=['GET', 'POST'])
-@admin_required
+@login_required
 def usuario_nuevo():
+    if session.get('rol') != 'administrador':
+        flash('Acceso denegado. Solo el administrador puede crear usuarios.', 'danger')
+        return redirect(url_for('dashboard'))
     if request.method == 'POST':
-        username = request.form['username']
-        password = generate_password_hash(request.form['password'])
+        username = request.form['username'].strip()
+        password = request.form['password']
         rol = request.form['rol']
-        
+        if rol not in ('administrador', 'empleado', 'dueno'):
+            flash('Rol inválido.', 'danger')
+            return render_template('usuario_form.html', usuario=None, es_nuevo=True)
+
         conn = get_db()
         try:
-            conn.execute('INSERT INTO usuarios (username, password, rol, activo) VALUES (?, ?, ?, 1)', (username, password, rol))
+            conn.execute('INSERT INTO usuarios (username, password, rol, activo) VALUES (?, ?, ?, 1)',
+                         (username, generate_password_hash(password), rol))
             conn.commit()
             flash('Usuario creado exitosamente.', 'success')
             return redirect(url_for('usuarios'))
@@ -577,57 +798,229 @@ def usuario_nuevo():
             flash('El nombre de usuario ya existe.', 'danger')
         finally:
             conn.close()
-            
-    return render_template('usuario_form.html', usuario=None)
+
+    return render_template('usuario_form.html', usuario=None, es_nuevo=True)
+
+@app.route('/usuario/<int:id>/editar', methods=['GET', 'POST'])
+@login_required
+def usuario_editar(id):
+    if session.get('rol') != 'administrador':
+        flash('Acceso denegado. Solo el administrador puede editar usuarios.', 'danger')
+        return redirect(url_for('dashboard'))
+    conn = get_db()
+    try:
+        usuario = conn.execute('SELECT id, username, rol, activo FROM usuarios WHERE id = ?', (id,)).fetchone()
+        if not usuario:
+            flash('Usuario no encontrado.', 'danger')
+            return redirect(url_for('usuarios'))
+
+        if request.method == 'POST':
+            rol = request.form.get('rol', '').strip()
+            activo = 1 if request.form.get('activo') == '1' else 0
+            password = request.form.get('password', '')
+
+            if rol not in ('administrador', 'empleado', 'dueno'):
+                flash('Rol inválido.', 'danger')
+                return render_template('usuario_form.html', usuario=usuario, es_nuevo=False)
+
+            if password:
+                conn.execute('UPDATE usuarios SET rol = ?, activo = ?, password = ? WHERE id = ?',
+                             (rol, activo, generate_password_hash(password), id))
+            else:
+                conn.execute('UPDATE usuarios SET rol = ?, activo = ? WHERE id = ?',
+                             (rol, activo, id))
+            conn.commit()
+            flash('Usuario actualizado correctamente.', 'success')
+            return redirect(url_for('usuarios'))
+    finally:
+        conn.close()
+
+    return render_template('usuario_form.html', usuario=usuario, es_nuevo=False)
+
+@app.route('/usuario/<int:id>/eliminar', methods=['POST'])
+@login_required
+def usuario_eliminar(id):
+    if session.get('rol') != 'administrador':
+        flash('Acceso denegado. Solo el administrador puede eliminar usuarios.', 'danger')
+        return redirect(url_for('dashboard'))
+    if id == session.get('user_id'):
+        flash('No podés dar de baja tu propio usuario en sesión.', 'danger')
+        return redirect(url_for('usuarios'))
+    conn = get_db()
+    try:
+        conn.execute('UPDATE usuarios SET activo = 0 WHERE id = ?', (id,))
+        conn.commit()
+        flash('Usuario dado de baja correctamente.', 'success')
+    finally:
+        conn.close()
+    return redirect(url_for('usuarios'))
 
 # ----- RESERVA ONLINE PÚBLICA -----
 @app.route('/reserva_online', methods=['GET', 'POST'])
 def reserva_online():
     conn = get_db()
-    if request.method == 'POST':
-        cliente_nombre = request.form['cliente_nombre']
-        cliente_apellido = request.form['cliente_apellido']
-        cliente_telefono = request.form['cliente_telefono']
-        vehiculo_marca = request.form['vehiculo_marca']
-        vehiculo_modelo = request.form['vehiculo_modelo']
-        vehiculo_patente = request.form['vehiculo_patente'].upper()
-        servicio_id = request.form['servicio_id']
-        fecha = request.form['fecha']
-        hora = request.form['hora']
-        
-        # Check superposicion en turnos y reservas
-        exist_turno = conn.execute('SELECT id FROM turnos WHERE fecha = ? AND hora = ? AND estado != "Cancelado"', (fecha, hora)).fetchone()
-        exist_reserva = conn.execute('SELECT id FROM reservas WHERE fecha = ? AND hora = ? AND estado != "Cancelado"', (fecha, hora)).fetchone()
-        
-        if exist_turno or exist_reserva:
-            flash('El horario seleccionado ya está ocupado. Intente con otro.', 'danger')
-        else:
-            conn.execute('''
-                INSERT INTO reservas (cliente_nombre, cliente_apellido, cliente_telefono, vehiculo_marca, vehiculo_modelo, vehiculo_patente, servicio_id, fecha, hora)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (cliente_nombre, cliente_apellido, cliente_telefono, vehiculo_marca, vehiculo_modelo, vehiculo_patente, servicio_id, fecha, hora))
-            conn.commit()
-            conn.close()
-            return render_template('reserva_exitosa.html', 
-                                   nombre=cliente_nombre, 
-                                   fecha=fecha, hora=hora)
-            
-    servicios = conn.execute('SELECT * FROM servicios WHERE estado = 1').fetchall()
-    conn.close()
-    return render_template('reserva_online.html', servicios=servicios)
+    try:
+        if request.method == 'POST':
+            cliente_nombre = request.form['cliente_nombre'].strip()
+            cliente_apellido = request.form['cliente_apellido'].strip()
+            cliente_telefono = request.form['cliente_telefono'].strip()
+            vehiculo_marca = request.form['vehiculo_marca'].strip()
+            vehiculo_modelo = request.form['vehiculo_modelo'].strip()
+            patente_raw = request.form['vehiculo_patente']
+            servicio_id = request.form['servicio_id']
+            fecha = request.form['fecha']
+            hora = request.form['hora']
+
+            vehiculo_patente, err = validar_patente(patente_raw)
+            if err:
+                flash(err, 'danger')
+            else:
+                servicio = conn.execute('SELECT duracion FROM servicios WHERE id = ?', (servicio_id,)).fetchone()
+                duracion = int(servicio['duracion']) if servicio else 30
+
+                if hay_superposicion(conn, fecha, hora, duracion):
+                    flash('El horario seleccionado ya está ocupado. Intente con otro.', 'danger')
+                else:
+                    conn.execute('''
+                        INSERT INTO reservas (cliente_nombre, cliente_apellido, cliente_telefono, vehiculo_marca, vehiculo_modelo, vehiculo_patente, servicio_id, fecha, hora)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', (cliente_nombre, cliente_apellido, cliente_telefono, vehiculo_marca, vehiculo_modelo, vehiculo_patente, servicio_id, fecha, hora))
+                    conn.commit()
+                    return render_template('reserva_exitosa.html',
+                                           nombre=cliente_nombre,
+                                           fecha=fecha, hora=hora)
+
+        servicios = conn.execute('SELECT * FROM servicios WHERE estado = 1').fetchall()
+        return render_template('reserva_online.html', servicios=servicios)
+    finally:
+        conn.close()
+
 
 @app.route('/reservas')
 @login_required
 def reservas_list():
+    if session.get('rol') not in ['empleado', 'administrador']:
+        flash('Acceso denegado. Permisos insuficientes.', 'danger')
+        return redirect(url_for('dashboard'))
+
     conn = get_db()
-    reservas = conn.execute('''
-        SELECT r.*, s.nombre AS servicio
-        FROM reservas r
-        JOIN servicios s ON r.servicio_id = s.id
-        ORDER BY r.fecha ASC, r.hora ASC
-    ''').fetchall()
-    conn.close()
+    try:
+        reservas = conn.execute('''
+            SELECT r.*, s.nombre AS servicio
+            FROM reservas r
+            JOIN servicios s ON r.servicio_id = s.id
+            ORDER BY r.fecha ASC, r.hora ASC
+        ''').fetchall()
+    finally:
+        conn.close()
     return render_template('reservas.html', reservas=reservas)
+
+
+@app.route('/reserva/<int:id>/rechazar', methods=['POST'])
+@login_required
+def reserva_rechazar(id):
+    if session.get('rol') not in ['empleado', 'administrador']:
+        flash('Acceso denegado. Permisos insuficientes.', 'danger')
+        return redirect(url_for('dashboard'))
+
+    conn = get_db()
+    try:
+        reserva = conn.execute('SELECT estado FROM reservas WHERE id = ?', (id,)).fetchone()
+        if not reserva:
+            flash('Reserva no encontrada.', 'danger')
+            return redirect(url_for('reservas_list'))
+        conn.execute("UPDATE reservas SET estado = 'Cancelado' WHERE id = ?", (id,))
+        conn.commit()
+        flash(f'Reserva #{id} rechazada.', 'info')
+    finally:
+        conn.close()
+    return redirect(url_for('reservas_list'))
+
+
+@app.route('/reserva/<int:id>/aprobar', methods=['GET', 'POST'])
+@login_required
+def reserva_aprobar(id):
+    if session.get('rol') not in ['empleado', 'administrador']:
+        flash('Acceso denegado. Permisos insuficientes.', 'danger')
+        return redirect(url_for('dashboard'))
+
+    conn = get_db()
+    try:
+        reserva = conn.execute('''
+            SELECT r.*, s.nombre AS servicio_nombre, s.duracion
+            FROM reservas r
+            JOIN servicios s ON r.servicio_id = s.id
+            WHERE r.id = ?
+        ''', (id,)).fetchone()
+
+        if not reserva:
+            flash('Reserva no encontrada.', 'danger')
+            return redirect(url_for('reservas_list'))
+
+        if reserva['estado'] != 'Pendiente':
+            flash('Solo se pueden aprobar reservas en estado Pendiente.', 'warning')
+            return redirect(url_for('reservas_list'))
+
+        if hay_superposicion(conn, reserva['fecha'], reserva['hora'], int(reserva['duracion']), excluir_reserva_id=id):
+            flash('El horario ya no está libre para la duración del servicio.', 'danger')
+            return redirect(url_for('reservas_list'))
+
+        cliente_existente = conn.execute(
+            'SELECT * FROM clientes WHERE LOWER(nombre) = LOWER(?) AND LOWER(apellido) = LOWER(?) AND telefono = ?',
+            (reserva['cliente_nombre'], reserva['cliente_apellido'], reserva['cliente_telefono'])
+        ).fetchone()
+
+        patente_norm = normalizar_patente(reserva['vehiculo_patente'])
+        vehiculo_existente = conn.execute('SELECT * FROM vehiculos WHERE patente = ?', (patente_norm,)).fetchone()
+
+        if vehiculo_existente and (not cliente_existente or vehiculo_existente['cliente_id'] != cliente_existente['id']):
+            flash('La patente de la reserva ya pertenece a otro cliente registrado.', 'danger')
+            return redirect(url_for('reservas_list'))
+
+        if request.method == 'POST':
+            try:
+                if hay_superposicion(conn, reserva['fecha'], reserva['hora'], int(reserva['duracion']), excluir_reserva_id=id):
+                    flash('El horario ya no está libre para la duración del servicio.', 'danger')
+                    return redirect(url_for('reservas_list'))
+
+                if cliente_existente:
+                    cliente_id = cliente_existente['id']
+                else:
+                    email = request.form.get('email', '').strip()
+                    direccion = request.form.get('direccion', '').strip()
+                    cur_c = conn.execute(
+                        'INSERT INTO clientes (nombre, apellido, telefono, email, direccion) VALUES (?, ?, ?, ?, ?)',
+                        (reserva['cliente_nombre'], reserva['cliente_apellido'], reserva['cliente_telefono'], email, direccion)
+                    )
+                    cliente_id = cur_c.lastrowid
+
+                if vehiculo_existente:
+                    if vehiculo_existente['cliente_id'] != cliente_id:
+                        raise ValueError('La patente pertenece a otro cliente.')
+                    vehiculo_id = vehiculo_existente['id']
+                else:
+                    cur_v = conn.execute(
+                        "INSERT INTO vehiculos (cliente_id, marca, modelo, patente, tipo) VALUES (?, ?, ?, ?, 'Auto')",
+                        (cliente_id, reserva['vehiculo_marca'], reserva['vehiculo_modelo'], patente_norm)
+                    )
+                    vehiculo_id = cur_v.lastrowid
+
+                conn.execute(
+                    "INSERT INTO turnos (cliente_id, vehiculo_id, servicio_id, fecha, hora, estado, observaciones) VALUES (?, ?, ?, ?, ?, 'Pendiente', ?)",
+                    (cliente_id, vehiculo_id, reserva['servicio_id'], reserva['fecha'], reserva['hora'], f"Originado de reserva online #{id}")
+                )
+                conn.execute("UPDATE reservas SET estado = 'Aprobada' WHERE id = ?", (id,))
+                conn.commit()
+                flash(f'Reserva #{id} aprobada y turno creado correctamente.', 'success')
+                return redirect(url_for('reservas_list'))
+            except Exception as e:
+                conn.rollback()
+                flash(f'No se pudo aprobar la reserva: {str(e)}', 'danger')
+                return redirect(url_for('reservas_list'))
+
+        return render_template('reserva_aprobar.html', reserva=reserva, cliente_existente=cliente_existente)
+    finally:
+        conn.close()
 
 # ----- MÓDULO PRESUPUESTOS -----
 @app.route('/presupuestos')

@@ -1,0 +1,42 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="page-header">
+    <h2><i class="fas fa-history" style="color: var(--primary-color);"></i> Historial de Servicios - {{ vehiculo.marca }} {{ vehiculo.modelo }} ({{ vehiculo.patente }})</h2>
+    <a href="{{ url_for('vehiculos') }}" class="btn btn-secondary"><i class="fas fa-arrow-left"></i> Volver</a>
+</div>
+
+<div style="background: var(--card-bg); padding: 15px; border-radius: 8px; margin-bottom: 20px; border: 1px solid var(--border-color);">
+    <p><strong>Titular:</strong> {{ vehiculo.nombre }} {{ vehiculo.apellido }}</p>
+    <p><strong>Tipo:</strong> {{ vehiculo.tipo }}</p>
+</div>
+
+<div class="table-container">
+    <table>
+        <thead>
+            <tr>
+                <th>Fecha</th>
+                <th>Hora</th>
+                <th>Tipo de Servicio</th>
+                <th>Estado</th>
+                <th>Monto Cobrado</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for h in historial %}
+            <tr>
+                <td>{{ h.fecha }}</td>
+                <td>{{ h.hora }}</td>
+                <td><strong>{{ h.servicio }}</strong></td>
+                <td>{{ h.estado }}</td>
+                <td>${{ "%.2f"|format(h.monto_cobrado) }}</td>
+            </tr>
+            {% else %}
+            <tr>
+                <td colspan="5" style="text-align: center; padding: 20px; color: var(--text-muted);">Este vehículo aún no tiene servicios realizados.</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}
