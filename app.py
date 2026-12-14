@@ -17,6 +17,28 @@ def get_db():
     return conn
 
 
+def resumen_turno(conn, turno_id):
+    turno = conn.execute(
+        'SELECT t.id, t.estado, s.precio FROM turnos t JOIN servicios s ON t.servicio_id = s.id WHERE t.id = ?',
+        (turno_id,)
+    ).fetchone()
+    if not turno:
+        return None
+    pagos = conn.execute('SELECT * FROM pagos WHERE turno_id = ? ORDER BY id ASC', (turno_id,)).fetchall()
+    total = float(pagos[0]['monto_total']) if pagos else float(turno['precio'])
+    abonado = round(sum(float(p['monto_abonado']) for p in pagos), 2)
+    saldo = round(total - abonado, 2)
+    estado = 'Pagado' if saldo <= 0 else 'Pago parcial'
+    return {
+        'total': total,
+        'abonado': abonado,
+        'saldo': max(0.0, saldo),
+        'estado': estado,
+        'pagos': pagos,
+        'turno_estado': turno['estado'],
+    }
+
+
 def normalizar_patente(valor):
     return re.sub(r'[\s-]+', '', valor.strip().upper())
 
@@ -46,7 +68,7 @@ def hay_superposicion(conn, fecha, hora_inicio, duracion_min, excluir_turno_id=N
         SELECT t.id, t.hora, s.duracion
         FROM turnos t
         JOIN servicios s ON t.servicio_id = s.id
-        WHERE t.fecha = ? AND t.estado != 'Cancelado'
+        WHERE t.fecha = ? AND t.estado NOT IN ('Cancelado', 'Finalizado')
     '''
     p_turnos = [fecha]
     if excluir_turno_id is not None:
@@ -144,8 +166,9 @@ def dashboard():
     # Resumen Dashboard
     turnos_hoy = conn.execute('SELECT COUNT(*) FROM turnos WHERE fecha = ? AND estado != "Cancelado"', (today,)).fetchone()[0]
     autos_atendidos = conn.execute('SELECT COUNT(*) FROM turnos WHERE fecha = ? AND estado = "Finalizado"', (today,)).fetchone()[0]
-    ingresos = conn.execute('SELECT SUM(monto_abonado) FROM pagos WHERE fecha LIKE ?', (today + '%',)).fetchone()[0] or 0
-    pagos_pendientes = conn.execute('SELECT SUM(saldo_pendiente) FROM pagos').fetchone()[0] or 0
+    ingresos = conn.execute('SELECT COALESCE(SUM(monto_abonado), 0) FROM pagos WHERE fecha LIKE ?', (today + '%',)).fetchone()[0]
+    turnos_no_cancelados = conn.execute("SELECT id FROM turnos WHERE estado != 'Cancelado'").fetchall()
+    pagos_pendientes = round(sum(resumen_turno(conn, t['id'])['saldo'] for t in turnos_no_cancelados), 2)
     
     # Nuevas métricas
     total_clientes = conn.execute('SELECT COUNT(*) FROM clientes').fetchone()[0]
@@ -584,15 +607,42 @@ def turno_cambiar_estado(id, estado):
 @login_required
 def pagos():
     conn = get_db()
-    pagos = conn.execute('''
-        SELECT p.*, t.fecha as turno_fecha, t.hora as turno_hora, c.nombre, c.apellido
-        FROM pagos p
-        JOIN turnos t ON p.turno_id = t.id
-        JOIN clientes c ON t.cliente_id = c.id
-        ORDER BY p.id DESC
-    ''').fetchall()
-    conn.close()
-    return render_template('pagos.html', pagos=pagos)
+    try:
+        turnos_con_pagos = conn.execute('''
+            SELECT t.id AS turno_id, t.fecha AS turno_fecha, t.hora AS turno_hora,
+                   c.nombre, c.apellido, MAX(p.id) AS ultimo_pago_id
+            FROM pagos p
+            JOIN turnos t ON p.turno_id = t.id
+            JOIN clientes c ON t.cliente_id = c.id
+            GROUP BY t.id
+            ORDER BY ultimo_pago_id DESC
+        ''').fetchall()
+
+        pagos_agrupados = []
+        for row in turnos_con_pagos:
+            res = resumen_turno(conn, row['turno_id'])
+            ultimo = res['pagos'][-1]
+            primero = res['pagos'][0]
+            pagos_agrupados.append({
+                'turno_id': row['turno_id'],
+                'turno_fecha': row['turno_fecha'],
+                'turno_hora': row['turno_hora'],
+                'nombre': row['nombre'],
+                'apellido': row['apellido'],
+                'total': res['total'],
+                'abonado': res['abonado'],
+                'saldo': res['saldo'],
+                'estado': res['estado'],
+                'turno_estado': res['turno_estado'],
+                'ultimo_pago_id': ultimo['id'],
+                'ultimo_metodo': ultimo['metodo_pago'],
+                'tipo_ajuste': primero['tipo_ajuste'],
+                'porcentaje_ajuste': primero['porcentaje_ajuste'],
+                'cobros': res['pagos'],
+            })
+    finally:
+        conn.close()
+    return render_template('pagos.html', pagos=pagos_agrupados)
 
 @app.route('/pago/nuevo/<int:turno_id>', methods=['GET', 'POST'])
 @login_required
@@ -606,7 +656,27 @@ def pago_nuevo(turno_id):
         JOIN servicios s ON t.servicio_id = s.id
         WHERE t.id = ?
     ''', (turno_id,)).fetchone()
-    
+
+    res = resumen_turno(conn, turno_id)
+    if not res:
+        flash('Turno no encontrado.', 'danger')
+        conn.close()
+        return redirect(url_for('pagos'))
+
+    if res['turno_estado'] == 'Cancelado':
+        flash('No se pueden registrar cobros para un turno cancelado.', 'danger')
+        conn.close()
+        return redirect(url_for('turnos'))
+
+    abonado_previo = res['abonado']
+    saldo_disponible = res['saldo']
+    pagos_previos = res['pagos']
+
+    if saldo_disponible <= 0:
+        flash('Este turno ya se encuentra completamente saldado.', 'warning')
+        conn.close()
+        return redirect(url_for('pagos'))
+
     if request.method == 'POST':
         try:
             monto_abonado = float(request.form.get('monto_abonado', '').strip().replace(',', '.'))
@@ -633,30 +703,48 @@ def pago_nuevo(turno_id):
         monto_ajuste = 0
         monto_total = subtotal
 
-        if tipo_ajuste == 'descuento':
-            if porcentaje_ajuste > 100 or porcentaje_ajuste < 0:
-                flash('El descuento debe estar entre 0% y 100%.', 'danger')
-                conn.close()
-                return render_template('pago_form.html', turno=turno)
-            monto_ajuste = subtotal * (porcentaje_ajuste / 100)
-            monto_total = subtotal - monto_ajuste
-        elif tipo_ajuste == 'aumento':
-            if porcentaje_ajuste < 0:
-                flash('El aumento no puede ser negativo.', 'danger')
-                conn.close()
-                return render_template('pago_form.html', turno=turno)
-            monto_ajuste = subtotal * (porcentaje_ajuste / 100)
-            monto_total = subtotal + monto_ajuste
-        else:
+        if pagos_previos:
+            monto_total = res['total']
+            subtotal = float(turno['precio'])
             tipo_ajuste = None
             porcentaje_ajuste = 0
+            monto_ajuste = 0
+            if monto_abonado > saldo_disponible:
+                flash(f'El monto ingresado (${monto_abonado:.2f}) supera el saldo pendiente (${saldo_disponible:.2f}).', 'danger')
+                conn.close()
+                return render_template('pago_form.html', turno=turno, saldo_disponible=saldo_disponible, abonado_previo=abonado_previo)
+            saldo_pendiente = round(saldo_disponible - monto_abonado, 2)
+        else:
+            if tipo_ajuste == 'descuento':
+                if porcentaje_ajuste > 100 or porcentaje_ajuste < 0:
+                    flash('El descuento debe estar entre 0% y 100%.', 'danger')
+                    conn.close()
+                    return render_template('pago_form.html', turno=turno, saldo_disponible=saldo_disponible, abonado_previo=abonado_previo)
+                monto_ajuste = subtotal * (porcentaje_ajuste / 100)
+                monto_total = subtotal - monto_ajuste
+            elif tipo_ajuste == 'aumento':
+                if porcentaje_ajuste < 0:
+                    flash('El aumento no puede ser negativo.', 'danger')
+                    conn.close()
+                    return render_template('pago_form.html', turno=turno, saldo_disponible=saldo_disponible, abonado_previo=abonado_previo)
+                monto_ajuste = subtotal * (porcentaje_ajuste / 100)
+                monto_total = subtotal + monto_ajuste
+            else:
+                tipo_ajuste = None
+                porcentaje_ajuste = 0
 
-        if monto_total < 0:
-            flash('El total final no puede ser negativo.', 'danger')
-            conn.close()
-            return render_template('pago_form.html', turno=turno)
-            
-        saldo_pendiente = monto_total - monto_abonado
+            if monto_total < 0:
+                flash('El total final no puede ser negativo.', 'danger')
+                conn.close()
+                return render_template('pago_form.html', turno=turno, saldo_disponible=saldo_disponible, abonado_previo=abonado_previo)
+
+            if monto_abonado > monto_total:
+                flash(f'El monto ingresado (${monto_abonado:.2f}) supera el total (${monto_total:.2f}).', 'danger')
+                conn.close()
+                return render_template('pago_form.html', turno=turno, saldo_disponible=saldo_disponible, abonado_previo=abonado_previo)
+
+            saldo_pendiente = round(monto_total - monto_abonado, 2)
+
         estado = 'Pagado' if saldo_pendiente <= 0 else 'Pago parcial'
         
         conn.execute('''
@@ -674,7 +762,7 @@ def pago_nuevo(turno_id):
         return redirect(url_for('pagos'))
         
     conn.close()
-    return render_template('pago_form.html', turno=turno)
+    return render_template('pago_form.html', turno=turno, saldo_disponible=saldo_disponible, abonado_previo=abonado_previo)
 
 @app.route('/comprobante/<int:pago_id>')
 @login_required
@@ -691,11 +779,12 @@ def comprobante(pago_id):
         WHERE p.id = ?
     ''', (pago_id,)).fetchone()
     
+    resumen = resumen_turno(conn, pago['turno_id']) if pago else None
     config = conn.execute('SELECT * FROM configuracion').fetchall()
     config_dict = {row['clave']: row['valor'] for row in config}
     conn.close()
     
-    return render_template('comprobante.html', pago=pago, config=config_dict)
+    return render_template('comprobante.html', pago=pago, resumen=resumen, config=config_dict)
 
 # ----- MÓDULO REPORTES -----
 @app.route('/reportes')

@@ -13,16 +13,22 @@
     </div>
 
     <form method="POST">
+        {% if abonado_previo|default(0) > 0 %}
+        <div class="alert alert-info" style="margin-bottom: 15px;">
+            Ya abonado previamente: <strong>${{ abonado_previo }}</strong>. Saldo pendiente a completar: <strong>${{ saldo_disponible }}</strong>.
+        </div>
+        {% endif %}
+
         <!-- SECCIÓN SUBTOTAL -->
         <div class="form-group" style="text-align: center; margin-bottom: 20px;">
-            <label style="color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; font-size: 0.9rem;">Subtotal</label>
+            <label style="color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; font-size: 0.9rem;">{{ 'Saldo a Pagar' if abonado_previo|default(0) > 0 else 'Subtotal' }}</label>
             <div style="font-size: 1.5rem; font-weight: bold; color: var(--text-main);">
-                $<span id="subtotal_display">{{ turno.precio }}</span>
+                $<span id="subtotal_display">{{ saldo_disponible if saldo_disponible is defined else turno.precio }}</span>
             </div>
-            <!-- Campo oculto del subtotal si hiciera falta, aunque lo toma del turno.precio en el server -->
         </div>
 
         <!-- SECCIÓN AJUSTE DE PRECIO -->
+        {% if abonado_previo|default(0) == 0 %}
         <div class="form-group" style="background: var(--bg-color); padding: 15px; border-radius: 8px; border: 1px dashed var(--border-color);">
             <label style="font-weight: 600; color: var(--text-main); margin-bottom: 10px;"><i class="fas fa-tags"></i> Ajuste de Precio</label>
             <div style="display: flex; gap: 10px; margin-bottom: 10px;">
@@ -45,12 +51,13 @@
             </div>
             <div id="ajuste_display" style="display: none; font-weight: bold; text-align: right; padding-right: 10px;"></div>
         </div>
+        {% endif %}
 
         <!-- SECCIÓN TOTAL -->
         <div class="form-group" style="text-align: center; margin-top: 20px; padding: 15px; background: rgba(34, 197, 94, 0.1); border-radius: 8px;">
             <label style="color: var(--success-color); text-transform: uppercase; letter-spacing: 1px; font-weight: bold;">Total Final</label>
             <div style="font-size: 2rem; font-weight: bold; color: var(--success-color);">
-                $<span id="total_final_display">{{ turno.precio }}</span>
+                $<span id="total_final_display">{{ saldo_disponible if saldo_disponible is defined else turno.precio }}</span>
             </div>
         </div>
 
@@ -68,13 +75,13 @@
 
         <div id="seccion_efectivo" class="form-group" style="background: var(--bg-color); padding: 15px; border-radius: 8px; border: 1px solid var(--border-color);">
             <label for="paga_con">¿Con cuánto paga el cliente? (Efectivo)</label>
-            <input type="number" step="0.01" min="0" id="paga_con" class="form-control" value="{{ turno.precio }}">
+            <input type="number" step="0.01" min="0" id="paga_con" class="form-control" value="{{ saldo_disponible if saldo_disponible is defined else turno.precio }}">
             <div id="vuelto_display" style="margin-top: 10px; font-size: 1.15rem; font-weight: bold; color: var(--primary-color);">
                 Vuelto a devolver: $0.00
             </div>
         </div>
 
-        <input type="hidden" id="monto_abonado" name="monto_abonado" value="{{ turno.precio }}">
+        <input type="hidden" id="monto_abonado" name="monto_abonado" value="{{ saldo_disponible if saldo_disponible is defined else turno.precio }}">
         
         <div style="display: flex; gap: 10px; margin-top: 30px;">
             <button type="submit" class="btn btn-success" style="flex: 1;"><i class="fas fa-check-circle"></i> Confirmar Pago</button>
@@ -85,7 +92,7 @@
 
 <script>
 document.addEventListener("DOMContentLoaded", function() {
-    const subtotal = parseFloat('{{ turno.precio }}');
+    const subtotal = parseFloat('{{ saldo_disponible if saldo_disponible is defined else turno.precio }}');
     
     const tipoAjusteSelect = document.getElementById('tipo_ajuste');
     const porcentajeSelect = document.getElementById('porcentaje_ajuste');
@@ -155,20 +162,22 @@ document.addEventListener("DOMContentLoaded", function() {
         actualizarVueltoYMonto();
     }
 
-    tipoAjusteSelect.addEventListener('change', function() {
-        if (this.value === '') {
-            porcentajeSelect.style.display = 'none';
-            porcentajeSelect.value = ""; 
-        } else {
-            porcentajeSelect.style.display = 'block';
-            if(porcentajeSelect.value === "") {
-                porcentajeSelect.value = "10"; // Default
+    if (tipoAjusteSelect && porcentajeSelect) {
+        tipoAjusteSelect.addEventListener('change', function() {
+            if (this.value === '') {
+                porcentajeSelect.style.display = 'none';
+                porcentajeSelect.value = ""; 
+            } else {
+                porcentajeSelect.style.display = 'block';
+                if(porcentajeSelect.value === "") {
+                    porcentajeSelect.value = "10"; // Default
+                }
             }
-        }
-        calcularTotal();
-    });
+            calcularTotal();
+        });
 
-    porcentajeSelect.addEventListener('input', calcularTotal);
+        porcentajeSelect.addEventListener('input', calcularTotal);
+    }
     metodoPagoSelect.addEventListener('change', actualizarVueltoYMonto);
     inputPagaCon.addEventListener('input', actualizarVueltoYMonto);
     actualizarVueltoYMonto();

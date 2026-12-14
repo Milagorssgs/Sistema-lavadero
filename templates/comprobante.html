@@ -46,16 +46,25 @@
                     <p style="color: orange;">Aumento ({{ pago.porcentaje_ajuste }}%): +${{ pago.monto_ajuste }}</p>
                 {% endif %}
                 <hr>
-                <p><strong>Monto Total (con ajuste): ${{ pago.monto_total }}</strong></p>
-            {% else %}
-                <p>Monto Total: ${{ pago.monto_total }}</p>
             {% endif %}
-            
-            <p>Monto Abonado: ${{ pago.monto_abonado }}</p>
-            <p>Saldo Pendiente: ${{ pago.saldo_pendiente }}</p>
+
+            <p><strong>Total del Servicio:</strong> ${{ resumen.total if resumen else pago.monto_total }}</p>
+            <p><strong>Abonado Acumulado:</strong> ${{ resumen.abonado if resumen else pago.monto_abonado }}</p>
+            <p><strong>Saldo Pendiente:</strong> ${{ resumen.saldo if resumen else pago.saldo_pendiente }}</p>
             <hr>
-            <h2>Total Abonado: ${{ pago.monto_abonado }}</h2>
+            <h2>Este Cobro: ${{ pago.monto_abonado }}</h2>
         </div>
+
+        {% if resumen and resumen.pagos|length > 0 %}
+        <div style="margin-top: 20px; font-size: 0.9rem;">
+            <strong>Detalle de cobros de esta venta:</strong>
+            <ul style="margin: 8px 0 0 18px; padding: 0;">
+                {% for c in resumen.pagos %}
+                <li>Cobro #{{ c.id }} — {{ c.fecha[:16] }} — ${{ c.monto_abonado }} ({{ c.metodo_pago }})</li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
         
         <button class="btn-print" onclick="window.print()">Imprimir / Guardar como PDF</button>
     </div>

@@ -9,11 +9,10 @@
     <table>
         <thead>
             <tr>
-                <th>ID Pago</th>
                 <th>Turno</th>
                 <th>Cliente</th>
                 <th>Total / Abonado / Saldo</th>
-                <th>Método</th>
+                <th>Último Método</th>
                 <th>Estado</th>
                 <th>Acción</th>
             </tr>
@@ -21,35 +20,40 @@
         <tbody>
             {% for p in pagos %}
             <tr>
-                <td><strong>#{{ p.id }}</strong></td>
                 <td>
                     <div><i class="far fa-calendar-alt" style="color: var(--text-muted);"></i> {{ p.turno_fecha }}</div>
                     <small><i class="far fa-clock" style="color: var(--text-muted);"></i> {{ p.turno_hora }}</small>
                 </td>
                 <td>
                     <div style="font-weight: 500;">{{ p.nombre }} {{ p.apellido }}</div>
+                    {% if p.cobros|length > 0 %}
+                    <details style="margin-top: 6px; font-size: 0.85rem;">
+                        <summary style="cursor: pointer; color: var(--primary-color);">Ver cobros ({{ p.cobros|length }})</summary>
+                        <ul style="margin: 6px 0 0 16px; padding: 0; list-style: disc;">
+                            {% for c in p.cobros %}
+                            <li>#{{ c.id }} — {{ c.fecha[:16] }} — <strong>${{ c.monto_abonado }}</strong> ({{ c.metodo_pago }})</li>
+                            {% endfor %}
+                        </ul>
+                    </details>
+                    {% endif %}
                 </td>
                 <td>
                     <div>
-                        Total: <span style="font-weight: 600;">${{ p.monto_total }}</span>
+                        Total: <span style="font-weight: 600;">${{ p.total }}</span>
                         {% if p.tipo_ajuste %}
                             <small title="{{ p.tipo_ajuste|capitalize }} del {{ p.porcentaje_ajuste }}%" style="color: {% if p.tipo_ajuste == 'descuento' %}var(--danger-color){% else %}#eab308{% endif %}; font-weight: bold; cursor: help;">
                                 {% if p.tipo_ajuste == 'descuento' %}<i class="fas fa-arrow-down"></i>{% else %}<i class="fas fa-arrow-up"></i>{% endif %}
                             </small>
                         {% endif %}
                     </div>
-                    <div>Abonado: <span style="color: var(--success-color); font-weight: 600;">${{ p.monto_abonado }}</span></div>
-                    {% if p.saldo_pendiente > 0 %}
-                    <div>Saldo: <span style="color: var(--danger-color); font-weight: 600;">${{ p.saldo_pendiente }}</span></div>
+                    <div>Abonado: <span style="color: var(--success-color); font-weight: 600;">${{ p.abonado }}</span></div>
+                    {% if p.saldo > 0 %}
+                    <div>Saldo: <span style="color: var(--danger-color); font-weight: 600;">${{ p.saldo }}</span></div>
                     {% endif %}
                 </td>
                 <td>
                     <span style="background: #e2e8f0; padding: 3px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: 500;">
-                        {% if p.metodo_pago == 'Efectivo' %}<i class="fas fa-money-bill-wave text-success"></i>
-                        {% elif p.metodo_pago == 'Transferencia' %}<i class="fas fa-mobile-alt text-info"></i>
-                        {% elif p.metodo_pago == 'Tarjeta' %}<i class="far fa-credit-card text-primary"></i>
-                        {% else %}<i class="fas fa-wallet text-secondary"></i>{% endif %}
-                        {{ p.metodo_pago }}
+                        {{ p.ultimo_metodo }}
                     </span>
                 </td>
                 <td>
@@ -57,15 +61,20 @@
                         {{ p.estado }}
                     </span>
                 </td>
-                <td>
-                    <a href="{{ url_for('comprobante', pago_id=p.id) }}" class="btn btn-info btn-sm" target="_blank" title="Ver Comprobante">
+                <td style="display: flex; gap: 6px;">
+                    <a href="{{ url_for('comprobante', pago_id=p.ultimo_pago_id) }}" class="btn btn-info btn-sm" target="_blank" title="Ver Comprobante">
                         <i class="fas fa-file-invoice"></i> Ver
                     </a>
+                    {% if p.saldo > 0 and p.turno_estado != 'Cancelado' %}
+                    <a href="{{ url_for('pago_nuevo', turno_id=p.turno_id) }}" class="btn btn-success btn-sm" title="Completar Pago">
+                        <i class="fas fa-dollar-sign"></i> Completar Pago
+                    </a>
+                    {% endif %}
                 </td>
             </tr>
             {% else %}
             <tr>
-                <td colspan="7" style="text-align: center; padding: 30px; color: var(--text-muted);">
+                <td colspan="6" style="text-align: center; padding: 30px; color: var(--text-muted);">
                     <i class="fas fa-receipt" style="font-size: 3rem; margin-bottom: 15px; display: block; color: #cbd5e1;"></i>
                     No hay pagos registrados en el sistema.
                 </td>
